@@ -1,0 +1,270 @@
+# Implementation Plan: AI-Powered Code Review Assistant
+
+## Overview
+
+Implement a stateless Node.js/TypeScript HTTP service that receives GitHub and GitLab webhook events, retrieves PR diffs, analyzes them with OpenAI GPT-4, and posts structured inline review comments back to the originating VCS platform. The implementation follows the pipeline: receive → validate → fetch diff → parse → load config → analyze → post comments.
+
+## Tasks
+
+- [x] 1. Initialize project structure and core configuration
+  - Create the directory layout under `src/` and `tests/` as defined in the design
+  - Initialize `package.json` with Node.js/TypeScript project settings
+  - Install and configure TypeScript (`tsconfig.json`) with strict mode
+  - Install core runtime dependencies: `express`, `pino`, `dotenv`, `zod`, `openai`, `@octokit/rest`, `parse-diff`, `micromatch`, `uuid`, `js-yaml`
+  - Install dev dependencies: `vitest`, `fast-check`, `@types/*`, `tsx`, `supertest`
+  - Create `.env.example` with all required environment variable placeholders (no real values)
+  - Add `.env` to `.gitignore`
+  - _Requirements: 7.4_
+
+- [ ] 2. Implement environment validation and structured logger
+  - [x] 2.1 Implement `src/config/env.ts` with Zod schema for all required env vars
+    - Define `EnvSchema` with `PORT`, `GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, `GITLAB_TOKEN`, `GITLAB_WEBHOOK_SECRET`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `LOG_LEVEL`
+    - Export `env` constant that calls `EnvSchema.parse(process.env)` — process exits on missing vars
+    - _Requirements: 7.4_
+  - [x] 2.2 Implement `src/logger/index.ts` using `pino`
+    - Configure `redact` paths covering token fields, API key fields, and authorization headers
+    - Export a singleton logger instance
+    - _Requirements: 7.1, 7.2, 7.3, 7.4_
+  - [ ]* 2.3 Write unit tests for env validation
+    - Test that missing required vars cause a thrown error
+    - Test that all optional vars have correct defaults
+    - _Requirements: 7.4_
+
+- [ ] 3. Implement webhook types and signature validation
+  - [x] 3.1 Define `src/webhooks/types.ts` with `WebhookEvent` interface
+    - Include `platform`, `repositoryId`, `prNumber`, `headSha`, `baseSha`, `action`, `rawPayload` fields
+    - _Requirements: 1.1, 1.2, 1.3_
+  - [x] 3.2 Implement GitHub signature validation in `src/webhooks/github.ts`
+    - Use `crypto.createHmac('sha256', secret)` over raw request body
+    - Compare against `X-Hub-Signature-256` header using `crypto.timingSafeEqual`
+    - Return HTTP 401 and log on failure; return HTTP 200 and enqueue on success
+    - Use `express.raw({ type: 'application/json' })` middleware before JSON parsing
+    - _Requirements: 1.4, 1.5_
+  - [x] 3.3 Implement GitLab token validation in `src/webhooks/gitlab.ts`
+    - Compare `X-Gitlab-Token` header against configured secret using `crypto.timingSafeEqual`
+    - Return HTTP 401 and log on failure; return HTTP 200 and enqueue on success
+    - _Requirements: 1.4, 1.5_
+  - [ ]* 3.4 Write property test for webhook signature validation (Property 1)
+    - **Property 1: Webhook Signature Validation Correctness**
+    - Generate random payloads and secrets; sign correctly → assert HTTP 200; tamper payload → assert HTTP 401
+    - **Validates: Requirements 1.4, 1.5**
+  - [ ]* 3.5 Write unit tests for webhook signature validation
+    - Test valid HMAC accepted, invalid HMAC rejected, missing header rejected, empty body rejected
+    - Test GitLab token match accepted, mismatch rejected
+    - _Requirements: 1.4, 1.5_
+
+- [ ] 4. Implement diff types, parser, and serializer
+  - [x] 4.1 Define `src/diff/types.ts` with `DiffLine`, `DiffFile`, and `ParsedDiff` interfaces
+    - Include `ChangeType`, `lineNumber`, `oldLineNumber`, `isBinary`, `totalChangedLines`, `truncated` fields
+    - _Requirements: 2.2_
+  - [x] 4.2 Implement `src/diff/parser.ts` wrapping `parse-diff`
+    - Map `parse-diff` output to `DiffFile[]` with correct `DiffLine` entries
+    - Detect binary files via `isBinary` flag and exclude them from `files` array
+    - Count `totalChangedLines` (additions + deletions only)
+    - Truncate to first 10,000 changed lines and set `truncated: true` when exceeded
+    - _Requirements: 2.2, 2.3, 2.4, 2.5_
+  - [x] 4.3 Implement `src/diff/serializer.ts` with `serialize(parsed: ParsedDiff): string`
+    - Reconstruct a unified diff string from the structured `ParsedDiff` representation
+    - _Requirements: 2.6_
+  - [ ]* 4.4 Write property test for diff parse round-trip (Property 2)
+    - **Property 2: Diff Parse Round-Trip**
+    - Generate random valid unified diff strings → parse → serialize → parse again → assert structural equivalence (same files, line counts, change types)
+    - **Validates: Requirements 2.2, 2.6**
+  - [ ]* 4.5 Write property test for binary file exclusion (Property 3)
+    - **Property 3: Binary Files Are Excluded**
+    - Generate diffs with random mix of binary and text files → assert no binary `DiffFile` entries in output
+    - **Validates: Requirements 2.5**
+  - [ ]* 4.6 Write property test for truncation invariant (Property 4)
+    - **Property 4: Truncation Invariant**
+    - Generate diffs with `totalChangedLines > 10,000` → assert result has `totalChangedLines ≤ 10,000` and `truncated === true`
+    - **Validates: Requirements 2.3**
+  - [ ]* 4.7 Write unit tests for diff parser
+    - Test single-file diff, multi-file diff, binary file detection, truncation at 10,000 lines, empty diff
+    - _Requirements: 2.2, 2.3, 2.4, 2.5_
+
+- [x] 5. Checkpoint — Ensure all tests pass
+  - Ensure all tests pass, ask the user if questions arise.
+
+- [ ] 6. Implement VCS adapter interface and GitHub adapter
+  - [x] 6.1 Define `src/vcs/types.ts` with `VcsAdapter` interface and `ReviewComment` type
+    - Include `fetchDiff`, `fetchConfig`, `postReviewComment`, `postSummaryComment` methods
+    - _Requirements: 1.1, 1.6, 2.1, 5.1_
+  - [x] 6.2 Implement `src/vcs/github-adapter.ts` using `@octokit/rest`
+    - Load `GITHUB_TOKEN` from env; initialize Octokit instance
+    - Implement `fetchDiff` to retrieve the raw unified diff via the Pulls API
+    - Implement `fetchConfig` to retrieve `.kiro-review.yml` from the repo root (return `null` if not found)
+    - Implement `postReviewComment` to create a pull request review comment at the specified file and line
+    - Implement `postSummaryComment` to post a general PR comment
+    - _Requirements: 1.1, 1.6, 2.1, 5.1, 5.3, 5.4, 6.1_
+  - [x] 6.3 Implement `src/vcs/gitlab-adapter.ts` using the GitLab REST API (`/api/v4`)
+    - Load `GITLAB_TOKEN` from env; use `node-fetch` or `axios` for HTTP calls
+    - Implement all four `VcsAdapter` methods mirroring the GitHub adapter
+    - _Requirements: 1.1, 1.6, 2.1, 5.1, 5.3, 5.4, 6.1_
+  - [ ]* 6.4 Write unit tests for VCS adapters
+    - Mock HTTP responses; test `fetchDiff`, `fetchConfig` (found and not found), `postReviewComment`, `postSummaryComment`
+    - _Requirements: 1.6, 2.1, 5.1_
+
+- [ ] 7. Implement config loader
+  - [x] 7.1 Define `src/config/types.ts` with `ReviewConfig` interface and `DEFAULT_CONFIG` constant
+    - Include `categories`, `minimumSeverity`, `excludePatterns` fields
+    - _Requirements: 6.1, 6.2, 6.3, 6.4, 6.5, 6.7_
+  - [x] 7.2 Implement `src/config/review-config.ts` config loader
+    - Parse raw YAML string using `js-yaml`
+    - Validate fields; return `DEFAULT_CONFIG` and set `configError` string on any invalid YAML or unrecognized fields
+    - Return `DEFAULT_CONFIG` when input is `null` (no config file present)
+    - _Requirements: 6.1, 6.2, 6.6, 6.7_
+  - [ ]* 7.3 Write property test for config fallback on invalid YAML (Property 12)
+    - **Property 12: Config Fallback on Invalid YAML**
+    - Generate random invalid YAML strings → assert loader always returns `DEFAULT_CONFIG` with non-null `configError`
+    - **Validates: Requirements 6.6**
+  - [ ]* 7.4 Write unit tests for config loader
+    - Test valid YAML, invalid YAML fallback, missing file fallback, unknown fields fallback
+    - _Requirements: 6.1, 6.6, 6.7_
+
+- [ ] 8. Implement retry utility and Analyzer
+  - [x] 8.1 Implement `src/analyzer/retry.ts` with `withRetry<T>` utility
+    - Exponential backoff: delays of `baseDelayMs * 2^(attempt-1)` for up to `maxAttempts` (default 3)
+    - Re-throw on final attempt
+    - _Requirements: 3.7, 5.5_
+  - [x] 8.2 Define `src/analyzer/types.ts` with `Finding`, `AnalysisResult`, and `Analyzer` interface
+    - Include `Severity`, `Category`, `filePath`, `startLine`, `endLine`, `title`, `description`, `remediation` fields
+    - _Requirements: 3.2, 3.3, 3.4, 3.5_
+  - [x] 8.3 Implement `src/analyzer/openai-analyzer.ts`
+    - Load `OPENAI_API_KEY` and `OPENAI_MODEL` from env; initialize OpenAI SDK client
+    - Build system prompt instructing GPT-4 to analyze only `+` lines and return `{ findings: Finding[] }` JSON
+    - Use `response_format: { type: 'json_object' }` for structured output
+    - Redact literal secret values from `description` and `remediation` fields before returning
+    - Wrap API call with `withRetry` (3 attempts, 1s base delay)
+    - Handle malformed JSON response by throwing a typed error
+    - Return zero findings without error when diff has no eligible changed lines
+    - _Requirements: 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 4.1, 4.2, 4.3, 4.4_
+  - [ ]* 8.4 Write property test for finding structural validity (Property 5)
+    - **Property 5: Finding Structural Validity**
+    - Generate random mock Analyzer outputs → assert every `Finding` has valid `severity`, `category`, non-empty `description`, and `filePath` present in the input `ParsedDiff`
+    - **Validates: Requirements 3.2, 3.3, 3.4**
+  - [ ]* 8.5 Write property test for secret values not echoed in findings (Property 6)
+    - **Property 6: Secret Values Not Echoed in Findings**
+    - Generate mock diff lines with synthetic secret strings → assert `description` and `remediation` never contain the literal secret value
+    - **Validates: Requirements 4.4**
+  - [ ]* 8.6 Write unit tests for Analyzer
+    - Test malformed OpenAI response handling, retry logic (mock 5xx then success), secret redaction, zero-finding case
+    - _Requirements: 3.6, 3.7, 4.4_
+
+- [ ] 9. Implement Poster (filter, formatter, and poster)
+  - [x] 9.1 Define `src/poster/types.ts` with `Poster` interface
+    - Include `post(event, result, config, adapter, configError?)` signature
+    - _Requirements: 5.1, 5.2, 5.3, 5.4_
+  - [x] 9.2 Implement `src/poster/filter.ts`
+    - Filter findings by `config.categories` (skip disabled categories)
+    - Filter by `config.minimumSeverity` using `SEVERITY_ORDER` map
+    - Filter by `config.excludePatterns` using `micromatch`
+    - _Requirements: 6.3, 6.4, 6.5_
+  - [x] 9.3 Implement `src/poster/formatter.ts`
+    - Format each `Finding` as a Markdown comment body: `**[{SEVERITY}] {CATEGORY}: {title}**\n\n{description}\n\n💡 **Suggested fix:** {remediation}`
+    - Omit the remediation line when `remediation` is `null`
+    - _Requirements: 5.2_
+  - [x] 9.4 Implement `src/poster/poster.ts`
+    - Apply filter, then post each passing finding as an inline review comment via `adapter.postReviewComment`
+    - Wrap each post call with `withRetry` (3 attempts)
+    - Build and post summary comment grouping findings by category and severity
+    - Post "✅ No issues detected" summary when zero findings pass the filter
+    - Post config error warning comment when `configError` is provided
+    - Post truncation notice in summary when `ParsedDiff.truncated` is `true`
+    - _Requirements: 5.1, 5.2, 5.3, 5.4, 5.5, 5.7, 6.6, 2.3_
+  - [ ]* 9.5 Write property test for review comment format completeness (Property 7)
+    - **Property 7: Review Comment Format Completeness**
+    - Generate random `Finding` values → assert formatted comment body contains category, severity, description, and remediation (when non-null)
+    - **Validates: Requirements 5.2**
+  - [ ]* 9.6 Write property test for summary comment count accuracy (Property 8)
+    - **Property 8: Summary Comment Count Accuracy**
+    - Generate random finding lists → assert summary comment body contains correct counts per category/severity combination
+    - **Validates: Requirements 5.3**
+  - [ ]* 9.7 Write property test for severity filter monotonicity (Property 9)
+    - **Property 9: Severity Filter Monotonicity**
+    - Generate random finding lists and severity thresholds T → assert filter output with T is a superset of output with any strictly higher threshold T'
+    - **Validates: Requirements 6.4**
+  - [ ]* 9.8 Write property test for category filter correctness (Property 10)
+    - **Property 10: Category Filter Correctness**
+    - Generate random finding lists and category configs → assert all output findings have enabled categories only, and no disabled-category finding appears
+    - **Validates: Requirements 6.3**
+  - [ ]* 9.9 Write property test for glob exclusion filter correctness (Property 11)
+    - **Property 11: Glob Exclusion Filter Correctness**
+    - Generate random finding lists and glob patterns → assert no output finding's `filePath` matches any pattern
+    - **Validates: Requirements 6.5**
+  - [ ]* 9.10 Write unit tests for Poster filter
+    - Test severity threshold filtering, category filtering, glob exclusion patterns
+    - _Requirements: 6.3, 6.4, 6.5_
+
+- [x] 10. Checkpoint — Ensure all tests pass
+  - Ensure all tests pass, ask the user if questions arise.
+
+- [ ] 11. Implement review job queue and pipeline wiring
+  - [x] 11.1 Define `ReviewJob` type in `src/webhooks/types.ts`
+    - Include `id` (UUID), `event`, `enqueuedAt`, `status`, `failureStage`, `failureMessage` fields
+    - _Requirements: 7.1, 7.2, 7.3_
+  - [x] 11.2 Implement the async review pipeline runner
+    - Create `src/pipeline.ts` that orchestrates: fetch diff → parse → load config → analyze → post comments
+    - Log structured entries at each stage (webhook received, review complete, failure)
+    - Set `failureStage` and `failureMessage` on the job when any stage throws
+    - Handle the truncation notice: if `ParsedDiff.truncated`, include notice in summary comment
+    - _Requirements: 2.3, 7.1, 7.2, 7.3_
+  - [x] 11.3 Wire webhook handlers to enqueue `ReviewJob` and invoke the pipeline asynchronously
+    - Webhook handler returns HTTP 200 immediately after enqueue
+    - Pipeline runs in the background without blocking the response
+    - _Requirements: 1.2, 1.3_
+  - [ ]* 11.4 Write unit tests for pipeline error handling
+    - Test each `failureStage` path: diff-fetch failure, diff-parse failure, analyze failure, post failure
+    - Test that HTTP 200 is returned before pipeline completes
+    - _Requirements: 7.3_
+
+- [ ] 12. Implement Express app, health check, and server entry point
+  - [x] 12.1 Implement `src/health/index.ts` health check handler
+    - Return `{ status: 'ok' }` with HTTP 200 under normal conditions
+    - Return `{ status: 'degraded', reason: string }` with HTTP 503 when OpenAI is unreachable
+    - Cache the OpenAI reachability check for 30 seconds
+    - _Requirements: 7.5_
+  - [x] 12.2 Implement `src/app.ts` Express app setup
+    - Register `POST /webhooks/github` and `POST /webhooks/gitlab` routes with raw body middleware
+    - Register `GET /health` route
+    - Configure `pino-http` request logging middleware
+    - _Requirements: 1.1, 7.1_
+  - [x] 12.3 Implement `src/server.ts` entry point
+    - Import and run env validation (process exits on missing vars)
+    - Start the Express server on `PORT`
+    - Log startup message with port and environment
+    - _Requirements: 7.4_
+  - [ ]* 12.4 Write unit tests for health check
+    - Test HTTP 200 when OpenAI reachable, HTTP 503 when unreachable, cache behavior
+    - _Requirements: 7.5_
+
+- [ ] 13. Implement no-secrets-in-logs property test and integration tests
+  - [ ]* 13.1 Write property test for no secrets in log entries (Property 13)
+    - **Property 13: No Secrets in Log Entries**
+    - Run pipeline with known token values injected into env → capture pino log output → assert no log entry contains those literal token or key values
+    - **Validates: Requirements 7.4**
+  - [ ]* 13.2 Write integration test: full GitHub webhook → review pipeline (mocked OpenAI)
+    - Use recorded VCS API fixtures; verify inline comments and summary comment are posted
+    - _Requirements: 1.1, 1.2, 2.1, 3.1, 5.1, 5.3_
+  - [ ]* 13.3 Write integration test: full GitLab webhook → review pipeline (mocked OpenAI)
+    - Use recorded VCS API fixtures; verify inline comments and summary comment are posted
+    - _Requirements: 1.1, 1.3, 2.1, 3.1, 5.1, 5.3_
+  - [ ]* 13.4 Write integration test: webhook signature rejection
+    - Verify HTTP 401 returned and no pipeline work performed for both GitHub and GitLab
+    - _Requirements: 1.4, 1.5_
+  - [ ]* 13.5 Write integration test: truncation notice posted when diff exceeds 10,000 lines
+    - _Requirements: 2.3_
+  - [ ]* 13.6 Write integration test: config error warning comment posted on invalid `.kiro-review.yml`
+    - _Requirements: 6.6_
+
+- [x] 14. Final checkpoint — Ensure all tests pass
+  - Ensure all tests pass, ask the user if questions arise.
+
+## Notes
+
+- Tasks marked with `*` are optional and can be skipped for a faster MVP
+- Each task references specific requirements for traceability
+- Checkpoints at tasks 5, 10, and 14 ensure incremental validation
+- Property tests (Properties 1–13) validate universal correctness properties using `fast-check`
+- Unit tests validate specific examples and edge cases for each component
+- All secrets and tokens must come from environment variables — never hardcoded in source or tests
+- Test fixtures use clearly fake placeholder values (e.g., `test-token-placeholder`)
